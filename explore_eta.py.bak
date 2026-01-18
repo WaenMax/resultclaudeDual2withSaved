@@ -1,0 +1,651 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torch.nn.parameter import Parameter
+import numpy as np
+import scipy.sparse as sp
+import argparse
+import csv
+import os
+from copy import deepcopy
+from sklearn.metrics import roc_auc_score, average_precision_score
+import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')  # 使用非交互式后端
+try:
+    plt.style.use('seaborn-v0_8-darkgrid')
+except:
+    try:
+        plt.style.use('seaborn-darkgrid')
+    except:
+        pass  # 使用默认样式
+
+# DeepRobust 依赖
+from deeprobust.graph.data import Dataset
+from deeprobust.graph.defense import GCN
+from deeprobust.graph.global_attack import BaseAttack
+from deeprobust.graph import utils
+
+# ================= 核心组件：结构加权攻击器 =================
+
+class WeightedMettack(BaseAttack):
+    """
+    多策略图攻击器：支持不同的边选择策略
+    
+    策略 1 (Weight-Based): 纯权值引导 - 根据 W_ij = (d_i^eta + d_j^eta) 选择
+    策略 2 (Delete-Only): 基于梯度只删除边 - 用梯度找最关键的现有边删除
+    策略 3 (Add-Only): 基于梯度只添加边 - 用梯度找最优的非边位置添加
+    策略 4 (Grad-Flip): 基于梯度翻转边 - 标准Mettack风格，允许添加和删除
+    """
+    def __init__(self, model, nnodes, feature_shape, device='cuda', args={}):
+        super(WeightedMettack, self).__init__(model, nnodes, attack_structure=True, attack_features=False, device=device)
+        self.eta = args.get('eta', 0)
+        self.strategy = args.get('strategy', 'weight')  # 'weight', 'delete', 'add', 'flip'
+        self.edge_weights = None
+
+    def compute_edge_weights(self, adj, eta):
+        """
+        修正后的公式：移除 A_ij，计算全图任意两点间的结构脆弱性分数
+        """
+        # 1. 计算度数
+        if sp.issparse(adj):
+            degrees = np.array(adj.sum(axis=1)).flatten()
+        else:
+            degrees = np.array(adj.sum(axis=1)).flatten()
+        
+        degrees_tensor = torch.FloatTensor(degrees).to(self.device)
+        
+        # 2. 处理 eta=0 的情况 (Uniform Weight)
+        if eta == 0:
+            return torch.ones(adj.shape[0], adj.shape[0]).to(self.device)
+
+        # 3. 计算 d^eta (防止除零)
+        d_eta = torch.pow(degrees_tensor + 1e-6, eta)
+        
+        # 4. 广播计算 (d_i^eta + d_j^eta)
+        weight_matrix = d_eta.unsqueeze(1) + d_eta.unsqueeze(0)
+        
+        # 5. 归一化 (保持梯度总能量大致不变)
+        mean_weight = weight_matrix.mean()
+        weight_matrix = weight_matrix / (mean_weight + 1e-10)
+        
+        return weight_matrix
+
+    def attack(self, features, adj, labels, idx_train, idx_val, n_perturbations):
+        """根据策略选择不同的攻击方法"""
+        if self.strategy == 'weight':
+            return self._attack_weight_based(adj, n_perturbations)
+        elif self.strategy == 'delete':
+            return self._attack_delete_only(features, adj, labels, idx_train, idx_val, n_perturbations)
+        elif self.strategy == 'add':
+            return self._attack_add_only(features, adj, labels, idx_train, idx_val, n_perturbations)
+        elif self.strategy == 'flip':
+            return self._attack_grad_flip(features, adj, labels, idx_train, idx_val, n_perturbations)
+        else:
+            raise ValueError(f"Unknown strategy: {self.strategy}")
+    
+    def _attack_weight_based(self, adj, n_perturbations):
+        """策略1: 纯权值引导 - 根据度数权重选择边翻转"""
+        # 1. 计算结构权重
+        self.edge_weights = self.compute_edge_weights(adj, self.eta)
+        
+        # 2. 转换为 numpy
+        if sp.issparse(adj):
+            adj_array = adj.toarray()
+        else:
+            adj_array = np.array(adj)
+        
+        weights_array = self.edge_weights.cpu().numpy()
+        np.fill_diagonal(weights_array, 0)
+        
+        # 3. 只考虑上三角
+        upper_tri_mask = np.triu(np.ones_like(weights_array), k=1)
+        weights_array = weights_array * upper_tri_mask
+        
+        # 4. 排序并选择 Top-K
+        flat_weights = weights_array.flatten()
+        sorted_indices = np.argsort(flat_weights)[::-1]
+        
+        modified_adj = adj_array.copy()
+        count = 0
+        
+        for idx in sorted_indices:
+            if count >= n_perturbations:
+                break
+            u = idx // adj_array.shape[0]
+            v = idx % adj_array.shape[0]
+            if u >= v:
+                continue
+            # 翻转边
+            val = modified_adj[u, v]
+            modified_adj[u, v] = 1 - val
+            modified_adj[v, u] = 1 - val
+            count += 1
+        
+        return sp.csr_matrix(modified_adj)
+    
+    def _attack_delete_only(self, features, adj, labels, idx_train, idx_val, n_perturbations):
+        """策略2: Delete-Only - 纯权值驱动，只在现有边上按 W 排序删除 Top-K"""
+        # 1. 计算结构权重
+        self.edge_weights = self.compute_edge_weights(adj, self.eta)
+        
+        # 2. 转换为 numpy
+        if sp.issparse(adj):
+            adj_array = adj.toarray()
+        else:
+            adj_array = np.array(adj)
+        
+        weights_array = self.edge_weights.cpu().numpy()
+        np.fill_diagonal(weights_array, 0)
+        
+        # 3. 只考虑现有边：掩码到现有边上
+        scores = weights_array * adj_array  # 非边位置权值清零
+        
+        # 4. 只考虑上三角
+        upper_tri_mask = np.triu(np.ones_like(scores), k=1)
+        scores = scores * upper_tri_mask
+        
+        # 5. 排序并选择 Top-K 现有边删除
+        flat_scores = scores.flatten()
+        sorted_indices = np.argsort(flat_scores)[::-1]
+        
+        modified_adj = adj_array.copy()
+        count = 0
+        
+        for idx in sorted_indices:
+            if count >= n_perturbations:
+                break
+            u = idx // adj_array.shape[0]
+            v = idx % adj_array.shape[0]
+            if u >= v or adj_array[u, v] == 0:  # 只删除现有边
+                continue
+            # 删除边
+            modified_adj[u, v] = 0
+            modified_adj[v, u] = 0
+            count += 1
+        
+        return sp.csr_matrix(modified_adj)
+    
+    def _attack_add_only(self, features, adj, labels, idx_train, idx_val, n_perturbations):
+        """策略3: Add-Only - 纯权值驱动，只在非边上按 W 排序添加 Top-K"""
+        # 1. 计算结构权重
+        self.edge_weights = self.compute_edge_weights(adj, self.eta)
+        
+        # 2. 转换为 numpy
+        if sp.issparse(adj):
+            adj_array = adj.toarray()
+        else:
+            adj_array = np.array(adj)
+        
+        weights_array = self.edge_weights.cpu().numpy()
+        np.fill_diagonal(weights_array, 0)
+        
+        # 3. 只考虑非边：掩码到非边上
+        scores = weights_array * (1 - adj_array)  # 现有边位置权值清零
+        
+        # 4. 只考虑上三角
+        upper_tri_mask = np.triu(np.ones_like(scores), k=1)
+        scores = scores * upper_tri_mask
+        
+        # 5. 排序并选择 Top-K 非边添加
+        flat_scores = scores.flatten()
+        sorted_indices = np.argsort(flat_scores)[::-1]
+        
+        modified_adj = adj_array.copy()
+        count = 0
+        
+        for idx in sorted_indices:
+            if count >= n_perturbations:
+                break
+            u = idx // adj_array.shape[0]
+            v = idx % adj_array.shape[0]
+            if u >= v or adj_array[u, v] == 1:  # 只添加非边
+                continue
+            # 添加边
+            modified_adj[u, v] = 1
+            modified_adj[v, u] = 1
+            count += 1
+        
+        return sp.csr_matrix(modified_adj)
+    
+    def _attack_grad_flip(self, features, adj, labels, idx_train, idx_val, n_perturbations):
+        """策略4: Flip - 纯权值驱动，在所有节点对上按 W 排序翻转 Top-K（与 weight 一致）"""
+        # Flip 策略与 Weight 完全一致：都是在所有节点对上翻转边
+        return self._attack_weight_based(adj, n_perturbations)
+
+
+# ================= 绘图工具 =================
+
+def plot_results(df, dataset_name, strategy_list, eta_list, ptb_rate_list):
+    """为每个策略绘制独立的图，显示不同eta下准确率随扰动率的变化"""
+    
+    # 数据验证
+    print(f"\nDataFrame shape: {df.shape}")
+    print(f"Strategies in data: {df['strategy'].unique()}")
+    print(f"Eta values in data: {df['eta'].unique()}")
+    
+    # 设置颜色映射
+    colors = {10: '#e41a1c', 5: '#377eb8', 0: '#4daf4a', -5: '#984ea3', -10: '#ff7f00'}
+    markers = {10: 'o', 5: 's', 0: '^', -5: 'D', -10: 'v'}
+    
+    # ========== 为每个策略生成 NC Accuracy 图 ==========
+    for strategy in strategy_list:
+        try:
+            fig, ax = plt.subplots(figsize=(10, 7))
+            
+            # 绘制干净图的基线
+            clean_data = df[df['strategy'] == 'clean']
+            if len(clean_data) > 0:
+                clean_nc = clean_data.iloc[0]['nc']
+                ax.axhline(y=clean_nc, color='gray', linestyle='--', linewidth=2.5, 
+                          label='Clean Graph', alpha=0.7)
+            
+            lines_plotted = 0
+            # 为每个eta值绘制一条线
+            for eta in eta_list:
+                subset = df[(df['strategy'] == strategy) & (df['eta'] == eta)]
+                if len(subset) > 0:
+                    subset = subset.sort_values('ptb_rate')
+                    lines_plotted += 1
+                    
+                    ax.plot(subset['ptb_rate'], subset['nc'], 
+                           color=colors[eta], marker=markers[eta], 
+                           linewidth=2.5, markersize=9, 
+                           label=f'η={eta}', alpha=0.85,
+                           markeredgewidth=1.5, markeredgecolor='white')
+            
+            ax.set_xlabel('Perturbation Rate', fontsize=15, fontweight='bold')
+            ax.set_ylabel('Node Classification Accuracy', fontsize=15, fontweight='bold')
+            ax.set_title(f'NC Performance - Strategy: {strategy.upper()}', 
+                        fontsize=17, fontweight='bold', pad=15)
+            ax.grid(True, alpha=0.3, linestyle='--')
+            ax.legend(loc='best', fontsize=12, framealpha=0.95, edgecolor='black')
+            ax.tick_params(labelsize=13)
+            ax.set_xlim(-0.005, max(ptb_rate_list) + 0.005)
+            
+            plt.tight_layout()
+            plot_filename = f"nc_{strategy}_{dataset_name}.png"
+            plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
+            print(f"  ✓ {plot_filename} ({lines_plotted} lines plotted)")
+            plt.close()
+        except Exception as e:
+            print(f"  ✗ Error plotting NC for {strategy}: {e}")
+            import traceback
+            traceback.print_exc()
+            plt.close()
+    
+    # ========== 为每个策略生成 LP AUC 图 ==========
+    for strategy in strategy_list:
+        try:
+            fig, ax = plt.subplots(figsize=(10, 7))
+            
+            clean_data = df[df['strategy'] == 'clean']
+            if len(clean_data) > 0:
+                clean_lp = clean_data.iloc[0]['lp']
+                ax.axhline(y=clean_lp, color='gray', linestyle='--', linewidth=2.5, 
+                          label='Clean Graph', alpha=0.7)
+            
+            lines_plotted = 0
+            for eta in eta_list:
+                subset = df[(df['strategy'] == strategy) & (df['eta'] == eta)]
+                if len(subset) > 0:
+                    subset = subset.sort_values('ptb_rate')
+                    lines_plotted += 1
+                    
+                    ax.plot(subset['ptb_rate'], subset['lp'], 
+                           color=colors[eta], marker=markers[eta], 
+                           linewidth=2.5, markersize=9, 
+                           label=f'η={eta}', alpha=0.85,
+                           markeredgewidth=1.5, markeredgecolor='white')
+            
+            ax.set_xlabel('Perturbation Rate', fontsize=15, fontweight='bold')
+            ax.set_ylabel('Link Prediction AUC', fontsize=15, fontweight='bold')
+            ax.set_title(f'LP Performance - Strategy: {strategy.upper()}', 
+                        fontsize=17, fontweight='bold', pad=15)
+            ax.grid(True, alpha=0.3, linestyle='--')
+            ax.legend(loc='best', fontsize=12, framealpha=0.95, edgecolor='black')
+            ax.tick_params(labelsize=13)
+            ax.set_xlim(-0.005, max(ptb_rate_list) + 0.005)
+            
+            plt.tight_layout()
+            plot_filename = f"lp_{strategy}_{dataset_name}.png"
+            plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
+            print(f"  ✓ {plot_filename} ({lines_plotted} lines plotted)")
+            plt.close()
+        except Exception as e:
+            print(f"  ✗ Error plotting LP for {strategy}: {e}")
+            import traceback
+            traceback.print_exc()
+            plt.close()
+    
+    # ========== 为每个策略生成 NC Drop 图 ==========
+    for strategy in strategy_list:
+        try:
+            fig, ax = plt.subplots(figsize=(10, 7))
+            
+            lines_plotted = 0
+            for eta in eta_list:
+                subset = df[(df['strategy'] == strategy) & (df['eta'] == eta)]
+                if len(subset) > 0:
+                    subset = subset.sort_values('ptb_rate')
+                    lines_plotted += 1
+                    
+                    ax.plot(subset['ptb_rate'], subset['nc_drop'], 
+                           color=colors[eta], marker=markers[eta], 
+                           linewidth=2.5, markersize=9, 
+                           label=f'η={eta}', alpha=0.85,
+                           markeredgewidth=1.5, markeredgecolor='white')
+            
+            ax.axhline(y=0, color='black', linestyle='-', linewidth=1.5, alpha=0.5)
+            ax.set_xlabel('Perturbation Rate', fontsize=15, fontweight='bold')
+            ax.set_ylabel('NC Accuracy Drop', fontsize=15, fontweight='bold')
+            ax.set_title(f'Attack Effectiveness - Strategy: {strategy.upper()}', 
+                        fontsize=17, fontweight='bold', pad=15)
+            ax.grid(True, alpha=0.3, linestyle='--')
+            ax.legend(loc='best', fontsize=12, framealpha=0.95, edgecolor='black')
+            ax.tick_params(labelsize=13)
+            ax.set_xlim(-0.005, max(ptb_rate_list) + 0.005)
+            
+            plt.tight_layout()
+            plot_filename = f"nc_drop_{strategy}_{dataset_name}.png"
+            plt.savefig(plot_filename, dpi=300, bbox_inches='tight')
+            print(f"  ✓ {plot_filename} ({lines_plotted} lines plotted)")
+            plt.close()
+        except Exception as e:
+            print(f"  ✗ Error plotting NC Drop for {strategy}: {e}")
+            import traceback
+            traceback.print_exc()
+            plt.close()
+    
+    print(f"\n✓ Total: {len(strategy_list) * 3} plots expected")
+
+
+def normalize_features(features):
+    """归一化特征矩阵"""
+    if sp.issparse(features):
+        rowsum = np.array(features.sum(1)).flatten()
+        return sp.diags(1.0 / np.clip(rowsum, 1e-12, None)).dot(features)
+    else:
+        rowsum = features.sum(axis=1).flatten()
+        return features * (1.0 / np.clip(rowsum, 1e-12, None))[:, np.newaxis]
+
+def evaluate_nc(adj, features, labels, idx_train, idx_val, idx_test, device):
+    """评估节点分类 (GCN) - 与 run_experiment_v5.py 保持一致"""
+    try:
+        # 确保输入格式正确
+        if isinstance(features, torch.Tensor):
+            features = features.cpu().numpy()
+        if sp.issparse(features):
+            features = features.tocsr()
+        
+        if isinstance(adj, torch.Tensor):
+            adj = sp.csr_matrix(adj.cpu().numpy())
+        elif isinstance(adj, np.ndarray):
+            adj = sp.csr_matrix(adj)
+        elif sp.issparse(adj):
+            adj = adj.tocsr()
+        
+        # 训练 GCN
+        nfeat = features.shape[1]
+        nclass = int(labels.max()) + 1
+        gcn = GCN(nfeat=nfeat, nhid=16, nclass=nclass, dropout=0.5, device=device).to(device)
+        gcn.fit(features, adj, labels, idx_train, idx_val, train_iters=200, verbose=False)
+        
+        # 评估
+        gcn.eval()
+        output = gcn.predict(features, adj)
+        pred = output[idx_test].max(1)[1]
+        
+        idx_test_arr = np.array(idx_test) if isinstance(idx_test, (list, tuple)) else idx_test
+        labels_arr = np.array(labels) if not isinstance(labels, np.ndarray) else labels
+        
+        correct = pred.eq(torch.LongTensor(labels_arr[idx_test_arr]).to(device)).sum().item()
+        acc = correct / len(idx_test_arr)
+        
+        return acc, gcn  # 返回准确率和训练好的模型
+    except Exception as e:
+        print(f"Error in evaluate_nc: {e}")
+        import traceback
+        traceback.print_exc()
+        return 0.0, None
+
+def normalize_adj_for_lp(adj):
+    """归一化邻接矩阵用于LP评估"""
+    adj = adj + sp.eye(adj.shape[0])
+    rowsum = np.array(adj.sum(1)).flatten()
+    d_inv_sqrt = np.power(rowsum, -0.5)
+    d_inv_sqrt[np.isinf(d_inv_sqrt)] = 0.
+    d_mat = sp.diags(d_inv_sqrt)
+    return adj.dot(d_mat).transpose().dot(d_mat).tocsr()
+
+def sparse_to_torch(sparse_mx):
+    """转换稀疏矩阵为torch稀疏tensor"""
+    sparse_mx = sparse_mx.tocoo().astype(np.float32)
+    idx = torch.from_numpy(np.vstack((sparse_mx.row, sparse_mx.col)).astype(np.int64))
+    vals = torch.from_numpy(sparse_mx.data)
+    return torch.sparse_coo_tensor(idx, vals, torch.Size(sparse_mx.shape))
+
+def evaluate_lp(model, features, adj, device, test_ratio=0.1):
+    """评估链路预测 (GCN Embedding + Inner Product) - 与 run_experiment_v5.py 保持一致"""
+    try:
+        model.eval()
+        
+        # 确保 adj 是稀疏矩阵
+        if sp.issparse(adj):
+            adj_dense = np.array(adj.todense())
+        elif isinstance(adj, torch.Tensor):
+            adj_dense = adj.cpu().numpy()
+        else:
+            adj_dense = np.array(adj)
+        
+        # 采样测试边
+        edges = np.array(np.triu(adj_dense, k=1).nonzero()).T
+        if len(edges) == 0:
+            return 0.5, 0.5
+        
+        n_test = max(int(len(edges) * test_ratio), 1)
+        perm = np.random.permutation(len(edges))
+        test_pos = edges[perm[:n_test]]
+        
+        # 采样负样本
+        n_nodes = adj_dense.shape[0]
+        test_neg = []
+        while len(test_neg) < n_test:
+            i, j = np.random.randint(0, n_nodes, 2)
+            if i != j and adj_dense[i, j] == 0:
+                test_neg.append([i, j])
+        test_neg = np.array(test_neg)
+        
+        # 使用训练好的模型提取embedding
+        with torch.no_grad():
+            if isinstance(features, torch.Tensor):
+                feat_np = features.cpu().numpy()
+            elif sp.issparse(features):
+                feat_np = np.array(features.todense())
+            else:
+                feat_np = np.array(features)
+            
+            feat_t = torch.FloatTensor(feat_np).to(device)
+            adj_norm = normalize_adj_for_lp(sp.csr_matrix(adj_dense))
+            adj_t = sparse_to_torch(adj_norm).to(device)
+            
+            # 提取第一层GCN的输出作为embedding
+            if hasattr(model, 'gc1'):
+                emb = F.relu(model.gc1(feat_t, adj_t)).cpu().numpy()
+            else:
+                emb = model.predict(feat_np, sp.csr_matrix(adj_dense)).cpu().numpy()
+        
+        # 计算Inner Product分数
+        def scores(edges, emb):
+            return np.array([np.dot(emb[i], emb[j]) for i, j in edges])
+        
+        pos_s = scores(test_pos, emb)
+        neg_s = scores(test_neg, emb)
+        
+        # 应用sigmoid
+        y = np.concatenate([np.ones(len(pos_s)), np.zeros(len(neg_s))])
+        s = 1 / (1 + np.exp(-np.clip(np.concatenate([pos_s, neg_s]), -500, 500)))
+        
+        return roc_auc_score(y, s), average_precision_score(y, s)
+    except Exception as e:
+        print(f"Error in evaluate_lp: {e}")
+        import traceback
+        traceback.print_exc()
+        return 0.5, 0.5
+
+# ================= 主实验脚本 =================
+
+def run_exploration():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--dataset', type=str, default='cora')
+    parser.add_argument('--seed', type=int, default=15)
+    parser.add_argument('--device', type=str, default='cuda')
+    # 移除单一 ptb_rate 参数，改为探索多个比例
+    args = parser.parse_args()
+
+    # 设置随机种子
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if args.device == 'cuda': 
+        torch.cuda.manual_seed(args.seed)
+
+    # 加载数据
+    print(f"Loading {args.dataset} dataset...")
+    data = Dataset(root='/tmp/', name=args.dataset, setting='nettack')
+    adj, features, labels = data.adj, data.features, data.labels
+    idx_train, idx_val, idx_test = data.idx_train, data.idx_val, data.idx_test
+    
+    # 归一化特征（与 run_experiment_v5.py 保持一致）
+    features = normalize_features(features)
+    
+    print(f"  Nodes: {adj.shape[0]}, Edges: {adj.sum()//2}")
+    print(f"  Train/Val/Test: {len(idx_train)}/{len(idx_val)}/{len(idx_test)}")
+    
+    # 定义要探索的参数
+    ptb_rate_list = [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1,
+                     0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17, 0.18, 0.19, 0.2]
+    eta_list = [10, 5, 0, -5, -10]  # 5种不同的eta值
+    strategy_list = ['weight', 'delete', 'add', 'flip']  # 四种策略
+    
+    all_results = []
+    
+    print(f"\n=== Exploration on {args.dataset} ===")
+    
+    # 0. Clean Baseline (只计算一次)
+    print("\n[Clean Baseline]")
+    clean_nc, clean_model = evaluate_nc(adj, features, labels, idx_train, idx_val, idx_test, args.device)
+    clean_lp, clean_ap = evaluate_lp(clean_model, features, adj, args.device)
+    print(f"  NC Acc: {clean_nc:.4f}")
+    print(f"  LP AUC: {clean_lp:.4f}, AP: {clean_ap:.4f}")
+    
+    # 添加到结果中
+    all_results.append({
+        'ptb_rate': 0.0,
+        'strategy': 'clean',
+        'eta': 'Clean',
+        'nc': clean_nc,
+        'lp': clean_lp,
+        'nc_drop': 0.0,
+        'lp_drop': 0.0,
+        'edge_change': 0
+    })
+    
+    # 1. 三重循环：扰动比例 x 策略 x Eta
+    for ptb_rate in ptb_rate_list:
+        n_perturbations = int(adj.sum() // 2 * ptb_rate)
+        
+        print(f"\n{'='*70}")
+        print(f"Perturbation Rate: {ptb_rate} (n={n_perturbations})")
+        print(f"{'='*70}")
+        
+        for strategy in strategy_list:
+            print(f"\n{'='*70}")
+            print(f"Strategy: {strategy.upper()}")
+            print(f"{'='*70}")
+            
+            for eta in eta_list:
+                print(f"\n>>> Eta = {eta}...")
+                
+                attacker = WeightedMettack(
+                    model=None, nnodes=adj.shape[0], 
+                    feature_shape=features.shape, device=args.device,
+                    args={'eta': eta, 'strategy': strategy, 'lr': 0.1, 'epochs': 200}
+                )
+                attacker = attacker.to(args.device)
+                
+                modified_adj = attacker.attack(features, adj, labels, idx_train, idx_val, n_perturbations)
+                
+                # 评估
+                nc_acc, _ = evaluate_nc(modified_adj, features, labels, idx_train, idx_val, idx_test, args.device)
+                lp_auc, lp_ap = evaluate_lp(clean_model, features, modified_adj, args.device)
+                
+                nc_drop = clean_nc - nc_acc
+                lp_drop = clean_lp - lp_auc
+                
+                # 统计边的变化
+                if sp.issparse(modified_adj):
+                    mod_edges = int(modified_adj.sum() // 2)
+                else:
+                    mod_edges = int(np.sum(modified_adj) // 2)
+                orig_edges = int(adj.sum() // 2)
+                edge_change = int(mod_edges - orig_edges)
+                
+                print(f"  [{strategy}, Eta={eta}]")
+                print(f"    Edges: {orig_edges} → {mod_edges} ({edge_change:+d})")
+                print(f"    NC: {nc_acc:.4f} (Δ{nc_drop:+.4f})")
+                print(f"    LP: {lp_auc:.4f} (Δ{lp_drop:+.4f})")
+                
+                all_results.append({
+                    'ptb_rate': ptb_rate,
+                    'strategy': strategy,
+                    'eta': eta,
+                    'nc': nc_acc,
+                    'lp': lp_auc,
+                    'nc_drop': nc_drop,
+                    'lp_drop': lp_drop,
+                    'edge_change': edge_change
+                })
+
+    # 保存结果
+    import pandas as pd
+    df = pd.DataFrame(all_results)
+    filename = f"eta_exploration_{args.dataset}_full.csv"
+    df.to_csv(filename, index=False)
+    print(f"\n{'='*70}")
+    print(f"Results saved to {filename}")
+    print(f"{'='*70}")
+    
+    # 绘制图表
+    print("\nGenerating plots...")
+    plot_results(df, args.dataset, strategy_list, eta_list, ptb_rate_list)
+    
+    # 打印汇总统计
+    print("\n=== Summary by Strategy ===")
+    for strategy in strategy_list:
+        subset = df[df['strategy'] == strategy]
+        if len(subset) > 0:
+            print(f"\n{strategy.upper()}:")
+            print(subset[['eta', 'nc', 'lp', 'nc_drop', 'lp_drop', 'edge_change']].to_string(index=False))
+    
+    # 对比分析
+    print("\n=== Strategy Comparison (Best Performance) ===")
+    print(f"{'Strategy':<12} {'Best Eta':<10} {'NC Drop':<12} {'LP Drop':<12}")
+    print("-" * 50)
+    for strategy in strategy_list:
+        subset = df[df['strategy'] == strategy]
+        if len(subset) > 0:
+            best_row = subset.loc[subset['nc_drop'].idxmax()]
+            print(f"{strategy:<12} {best_row['eta']:<10.0f} {best_row['nc_drop']:<12.4f} {best_row['lp_drop']:<12.4f}")
+    
+    # Eta影响分析
+    print("\n=== Eta Impact Analysis ===")
+    for eta in eta_list:
+        subset = df[df['eta'] == eta]
+        if len(subset) > 0:
+            avg_nc_drop = subset['nc_drop'].mean()
+            avg_lp_drop = subset['lp_drop'].mean()
+            print(f"Eta={eta:3d}: Avg NC Drop={avg_nc_drop:+.4f}, Avg LP Drop={avg_lp_drop:+.4f}")
+
+if __name__ == '__main__':
+    run_exploration()
