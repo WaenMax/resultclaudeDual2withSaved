@@ -1,0 +1,11 @@
+deeprobust>=0.2
+numpy>=1.22
+scipy>=1.8
+pandas>=1.4
+matplotlib>=3.6
+tqdm>=4.64
+# openpyxl 用于将结果导出为 .xlsx（可选）
+openpyxl>=3.1
+# 注意：请按你的 CUDA 环境单独安装匹配的 PyTorch 版本
+# 例如 CPU 版：
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
