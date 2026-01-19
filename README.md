@@ -59,7 +59,7 @@ python test_quick_run.py
 
 ```bash
 # 示例：在 Cora 上使用 GPU 全量探索
-python explore_eta.py --dataset cora --device cuda --save_graphs
+python explore_eta.py --dataset cora --device cuda --save_graphs --evaluator gcn
 
 # 其他常用参数
 #   --dataset {cora|citeseer|pubmed}
@@ -68,6 +68,8 @@ python explore_eta.py --dataset cora --device cuda --save_graphs
 #   --sample                     对候选边使用概率采样（默认关闭，Top-K）
 #   --attack_force               即使已有缓存也强制重新生成改图
 #   --no_save_graphs             关闭缓存保存（默认开启）
+#   --evaluator {gcn|gat|appnp}  选择评估模型（默认 gcn）
+#   --repeat <int>               重复运行次数（不同种子），并输出平均结果
 ```
 
 运行完成后，关键输出包括：
@@ -93,7 +95,7 @@ python explore_eta.py --dataset cora --device cuda --save_graphs
 ## 常见改动入口
 - 新增/修改边选择策略：在 `WeightedMettackGPU` 中添加对应方法，并在 `attack(...)` 的分支里注册；遵循“生成候选掩码 → 选择 Top-K/采样 → 对称写回”范式。
 - 变更权重函数：修改 `compute_edge_weights(...)`，例如加入二阶信息或标签先验。
-- 替换评估模型：调整 `GCN_PyTorch` 与 `evaluate_nc_gpu(...)`（注意保持接口与训练/验证流程一致）。
+- 替换评估模型：可选 `GCN_PyTorch` / `GAT_PyTorch` / `APPNP_PyTorch`，分别对应 `--evaluator gcn|gat|appnp`。
 - 调整实验网格：修改 `run_exploration()` 内的 `ptb_rate_list`、`eta_list`、`strategy_list`。
 
 ## 性能与资源提示
@@ -103,6 +105,21 @@ python explore_eta.py --dataset cora --device cuda --save_graphs
 ## 复现技巧
 - 设定固定 `--seed` 并开启默认 Top-K；若使用 `--sample`，请注意随机性带来的波动。
 - 通过查看 `saved_graphs/.../*.pt` 中的 `perturbation_log` 可定位具体被翻转/删除/新增的边位置（上三角）。
+
+## 安装 deeprobust（GitHub 版本）
+如需直接使用 GitHub 版本（而非 PyPI 发布版），可执行：
+
+```bash
+# 方式一：直接从 GitHub 安装指定分支（示例 master）
+pip install git+https://github.com/DSE-MSU/DeepRobust.git@master
+
+# 方式二：本地可编辑安装
+git clone https://github.com/DSE-MSU/DeepRobust.git
+cd DeepRobust
+pip install -e .
+```
+
+完成后再次运行本项目脚本即可正常加载数据集。
 
 ## 许可证与致谢
 - 数据集加载来自 `deeprobust`，请遵循其许可证与使用规范。

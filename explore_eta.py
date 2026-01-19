@@ -239,6 +239,108 @@ class GCN_PyTorch(nn.Module):
         h = self.relu(h)
         return h  # (N, nhid)
 
+# ----------------- GAT (Graph Attention Network) -----------------
+
+class GAT_PyTorch(nn.Module):
+    """
+    两层 GAT（稠密实现，基于邻接掩码的注意力），默认多头第一层 + 单头第二层。
+    参考: Veličković et al., ICLR 2018.
+    注意：为保持可行性与简洁性，使用加性注意力：e_ij = LeakyReLU(a_src^T h_i + a_dst^T h_j)。
+    """
+    def __init__(self, nfeat, nhid, nclass, heads=8, dropout=0.6, alpha=0.2):
+        super(GAT_PyTorch, self).__init__()
+        self.heads = heads
+        self.nhid = nhid
+        self.dropout = nn.Dropout(p=dropout)
+        self.leakyrelu = nn.LeakyReLU(alpha)
+
+        # 第一层：线性 + 多头注意力参数
+        self.W1 = nn.Linear(nfeat, nhid * heads, bias=False)
+        self.a_src_1 = nn.Parameter(torch.empty(heads, nhid))
+        self.a_dst_1 = nn.Parameter(torch.empty(heads, nhid))
+
+        # 第二层：线性 + 单头注意力参数（输出类别）
+        self.W2 = nn.Linear(nhid * heads, nclass, bias=False)
+        self.a_src_2 = nn.Parameter(torch.empty(1, nclass))
+        self.a_dst_2 = nn.Parameter(torch.empty(1, nclass))
+
+        nn.init.xavier_uniform_(self.W1.weight)
+        nn.init.xavier_uniform_(self.W2.weight)
+        nn.init.xavier_uniform_(self.a_src_1)
+        nn.init.xavier_uniform_(self.a_dst_1)
+        nn.init.xavier_uniform_(self.a_src_2)
+        nn.init.xavier_uniform_(self.a_dst_2)
+
+    def _masked_softmax(self, scores, mask):
+        # mask: BoolTensor (N,N) 标识有效边；无效位置置为 -inf，沿行做 softmax
+        neg_inf = torch.finfo(scores.dtype).min
+        scores = scores.masked_fill(~mask, neg_inf)
+        return torch.softmax(scores, dim=1)
+
+    def forward(self, x, adj):
+        device = x.device
+        N = adj.shape[0]
+        # 加自环
+        A_hat = adj + torch.eye(N, device=device)
+        mask = A_hat > 0
+
+        # 第一层
+        h = self.W1(x)  # (N, nhid*heads)
+        h = self.dropout(h)
+        h_heads = h.view(N, self.heads, self.nhid)  # (N, H, D)
+        # 注意力分数: e^{(k)}_ij = LeakyReLU(a_src_k^T h_i + a_dst_k^T h_j)
+        e_src = torch.einsum('nhd,hd->nh', h_heads, self.a_src_1)  # (N,H)
+        e_dst = torch.einsum('nhd,hd->nh', h_heads, self.a_dst_1)  # (N,H)
+        # 将 e_src/e_dst 扩展成 (H, N, N)
+        e_src_exp = e_src.transpose(0,1).unsqueeze(2).expand(self.heads, N, N)
+        e_dst_exp = e_dst.transpose(0,1).unsqueeze(1).expand(self.heads, N, N)
+        e = self.leakyrelu(e_src_exp + e_dst_exp)  # (H, N, N)
+        mask_h = mask.unsqueeze(0).expand(self.heads, N, N)
+        alpha = self._masked_softmax(e, mask_h)  # (H, N, N)
+        # 聚合：每个头 (N,N) @ (N,D) -> (N,D)
+        h_heads_t = h_heads.transpose(0,1)  # (H,N,D)
+        out_heads = torch.einsum('hij,hjd->hid', alpha, h_heads_t)  # (H,N,D)
+        out = out_heads.transpose(0,1).reshape(N, self.heads * self.nhid)  # (N, H*D)
+        out = F.elu(out)
+        out = self.dropout(out)
+
+        # 第二层（单头注意力到类别维度）
+        z = self.W2(out)  # (N, nclass)
+        e2_src = torch.matmul(z, self.a_src_2.t()).squeeze(1)  # (N,)
+        e2_dst = torch.matmul(z, self.a_dst_2.t()).squeeze(1)  # (N,)
+        e2 = self.leakyrelu(e2_src.unsqueeze(1) + e2_dst.unsqueeze(0))  # (N,N)
+        alpha2 = self._masked_softmax(e2, mask)
+        logits = torch.matmul(alpha2, z)  # (N, nclass)
+        return logits
+
+# ----------------- APPNP (Personalized PageRank) -----------------
+
+class APPNP_PyTorch(nn.Module):
+    """
+    两层 MLP + K 次 PPR 传播：Y^{k+1} = (1-\alpha) S Y^k + \alpha Z
+    参考: Klicpera et al., ICLR 2019.
+    """
+    def __init__(self, nfeat, nhid, nclass, K=10, alpha=0.1, dropout=0.5):
+        super(APPNP_PyTorch, self).__init__()
+        self.fc1 = nn.Linear(nfeat, nhid, bias=False)
+        self.fc2 = nn.Linear(nhid, nclass, bias=False)
+        self.relu = nn.ReLU()
+        self.dropout = nn.Dropout(p=dropout)
+        self.K = K
+        self.alpha = alpha
+
+    def forward(self, x, adj_norm):
+        # MLP part
+        z = self.fc1(x)
+        z = self.relu(z)
+        z = self.dropout(z)
+        z = self.fc2(z)  # (N, nclass)
+        # PPR propagation
+        y = z
+        for _ in range(self.K):
+            y = (1 - self.alpha) * torch.matmul(adj_norm, y) + self.alpha * z
+        return y
+
 # ================= GPU 辅助函数 =================
 
 def normalize_features_tensor(features):
@@ -394,6 +496,116 @@ def evaluate_nc_gpu(adj, features, labels, idx_train, idx_val, idx_test, device,
         return acc, model
     except Exception as e:
         print(f"Error in evaluate_nc_gpu: {e}")
+        import traceback
+        traceback.print_exc()
+        return 0.0, None
+
+def evaluate_nc_gat_gpu(adj, features, labels, idx_train, idx_val, idx_test, device, train_iters=200, lr=0.005):
+    """
+    使用两层 GAT 在 GPU 上训练并评估。学习率默认更小以稳定注意力训练。
+    """
+    try:
+        N, num_features = features.shape
+        nclass = int(labels.max().item()) + 1
+        model = GAT_PyTorch(nfeat=num_features, nhid=8, nclass=nclass, heads=8, dropout=0.6, alpha=0.2).to(device)
+        optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=5e-4)
+
+        # 使用带自环的邻接作为掩码
+        adj_used = adj
+        best_val_loss = float('inf')
+        best_state = None
+        patience = 20
+        wait = 0
+
+        for epoch in range(train_iters):
+            model.train()
+            optimizer.zero_grad()
+            logits = model(features, adj_used)
+            loss = F.cross_entropy(logits[idx_train], labels[idx_train])
+            loss.backward()
+            optimizer.step()
+
+            model.eval()
+            with torch.no_grad():
+                val_logits = model(features, adj_used)
+                val_loss = F.cross_entropy(val_logits[idx_val], labels[idx_val]).item()
+
+            if val_loss < best_val_loss - 1e-6:
+                best_val_loss = val_loss
+                best_state = {k: v.cpu() for k, v in model.state_dict().items()}
+                wait = 0
+            else:
+                wait += 1
+                if wait >= patience:
+                    break
+
+        if best_state is not None:
+            sd_on_device = {k: v.to(device) for k, v in best_state.items()}
+            model.load_state_dict(sd_on_device)
+
+        model.eval()
+        with torch.no_grad():
+            logits = model(features, adj_used)
+            preds = logits[idx_test].argmax(dim=1)
+            correct = (preds == labels[idx_test]).sum().item()
+            acc = correct / idx_test.numel()
+        return acc, model
+    except Exception as e:
+        print(f"Error in evaluate_nc_gat_gpu: {e}")
+        import traceback
+        traceback.print_exc()
+        return 0.0, None
+
+def evaluate_nc_appnp_gpu(adj, features, labels, idx_train, idx_val, idx_test, device, train_iters=200, lr=0.01, K=10, alpha=0.1):
+    """
+    使用 APPNP 在 GPU 上训练并评估。
+    """
+    try:
+        N, num_features = features.shape
+        nclass = int(labels.max().item()) + 1
+        adj_norm = normalize_adj_tensor(adj)
+        model = APPNP_PyTorch(nfeat=num_features, nhid=32, nclass=nclass, K=K, alpha=alpha, dropout=0.5).to(device)
+        optimizer = optim.Adam(model.parameters(), lr=lr, weight_decay=5e-4)
+        best_val_loss = float('inf')
+        best_state = None
+        patience = 20
+        wait = 0
+
+        for epoch in range(train_iters):
+            model.train()
+            optimizer.zero_grad()
+            logits = model(features, adj_norm)
+            loss = F.cross_entropy(logits[idx_train], labels[idx_train])
+            loss.backward()
+            optimizer.step()
+
+            model.eval()
+            with torch.no_grad():
+                val_logits = model(features, adj_norm)
+                val_loss = F.cross_entropy(val_logits[idx_val], labels[idx_val]).item()
+
+            if val_loss < best_val_loss - 1e-6:
+                best_val_loss = val_loss
+                best_state = {k: v.cpu() for k, v in model.state_dict().items()}
+                wait = 0
+            else:
+                wait += 1
+                if wait >= patience:
+                    break
+
+        if best_state is not None:
+            sd_on_device = {k: v.to(device) for k, v in best_state.items()}
+            model.load_state_dict(sd_on_device)
+
+        model.eval()
+        with torch.no_grad():
+            logits = model(features, adj_norm)
+            preds = logits[idx_test].argmax(dim=1)
+            correct = (preds == labels[idx_test]).sum().item()
+            acc = correct / idx_test.numel()
+        return acc, model
+    except Exception as e:
+        print(f"Error in evaluate_nc_appnp_gpu: {e}")
         import traceback
         traceback.print_exc()
         return 0.0, None
@@ -735,6 +947,8 @@ def run_exploration():
     parser.add_argument('--device', type=str, default='cuda')
     parser.add_argument('--sample', action='store_true', help='Use probability sampling in WeightedMettackGPU')
     parser.add_argument('--attack_force', action='store_true', help='Force re-generation even if cached graph exists')
+    parser.add_argument('--evaluator', type=str, default='gcn', choices=['gcn','gat','appnp'], help='Choose evaluator model')
+    parser.add_argument('--repeat', type=int, default=1, help='Repeat runs with different seeds and average results')
     # # NOTE: action='store_true' typically defaults to False; to honor request default True, set default=True
     # parser.add_argument('--save_graphs', action='store_true', default=True, help='Enable saving generated graphs (default: True)')
        # NOTE: action='store_true' typically defaults to False; keep default True but allow disabling via --no_save_graphs
@@ -744,10 +958,6 @@ def run_exploration():
     parser.set_defaults(save_graphs=True)
     args = parser.parse_args()
 
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    if args.device == 'cuda':
-        torch.cuda.manual_seed_all(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() or args.device == 'cpu' else 'cpu')
 
     print(f"Loading {args.dataset} dataset...")
@@ -787,16 +997,31 @@ def run_exploration():
     all_results = []
 
     print(f"\n=== Exploration on {args.dataset} ===")
-    print("\n[Clean Baseline]")
 
-    # 统计总体步数：1（baseline） + 所有 (ptb_rate x strategy x eta)
-    total_steps = 1 + len(ptb_rate_list) * len(strategy_list) * len(eta_list)
-    pbar = tqdm(total=total_steps, desc=f"Exploration:{args.dataset}", unit="step")
+    all_runs_results = []
+    for run_idx in range(args.repeat):
+        # 设置不同种子以便取平均（保持 run_idx=0 为原始 seed）
+        cur_seed = args.seed + run_idx
+        np.random.seed(cur_seed)
+        torch.manual_seed(cur_seed)
+        if args.device == 'cuda':
+            torch.cuda.manual_seed_all(cur_seed)
 
-    # Clean baseline：在原始图上训练并评估节点分类（全部 GPU）
-    clean_nc, clean_model = evaluate_nc_gpu(adj_tensor, feat_tensor, labels, idx_train, idx_val, idx_test, device)
-    print(f"  NC Acc: {clean_nc:.4f}")
-    pbar.update(1)
+        print(f"\n[Clean Baseline] (seed={cur_seed})")
+        total_steps = 1 + len(ptb_rate_list) * len(strategy_list) * len(eta_list)
+        pbar = tqdm(total=total_steps, desc=f"Exploration:{args.dataset}:seed{cur_seed}", unit="step")
+
+        # Clean baseline：根据评估器选择
+        if args.evaluator == 'gcn':
+            clean_nc, clean_model = evaluate_nc_gpu(adj_tensor, feat_tensor, labels, idx_train, idx_val, idx_test, device)
+        elif args.evaluator == 'gat':
+            clean_nc, clean_model = evaluate_nc_gat_gpu(adj_tensor, feat_tensor, labels, idx_train, idx_val, idx_test, device)
+        elif args.evaluator == 'appnp':
+            clean_nc, clean_model = evaluate_nc_appnp_gpu(adj_tensor, feat_tensor, labels, idx_train, idx_val, idx_test, device)
+        else:
+            raise ValueError(f"Unknown evaluator: {args.evaluator}")
+        print(f"  NC Acc: {clean_nc:.4f}")
+        pbar.update(1)
 
     # Compute clean stratified accuracy and baseline heterophily
     try:
@@ -811,10 +1036,10 @@ def run_exploration():
         print(f"Error computing baseline heterophily: {e}")
         clean_base_hetero = 0.0
 
-    all_results.append({
+        all_results.append({
         'ptb_rate': 0.0,
         'strategy': 'clean',
-        'eta': 'Clean',
+            'eta': 'Clean',
         'nc': float(clean_nc),
         'nc_drop': 0.0,
         'edge_change': 0,
@@ -823,7 +1048,7 @@ def run_exploration():
         'denoising_factor': 0.0,
         'acc_top': float(clean_acc_top),
         'acc_bot': float(clean_acc_bot)
-    })
+        })
 
     orig_edges = int(adj_tensor.sum().item() // 2)
 
@@ -863,7 +1088,12 @@ def run_exploration():
                     idx_test_used = loaded.get('idx_test') if loaded.get('idx_test') is not None else idx_test
 
                     # Evaluate on loaded modified graph (re-train to keep metrics consistent)
-                    nc_acc, nc_model = evaluate_nc_gpu(modified_adj, feat_used, labels_used, idx_train_used, idx_val_used, idx_test_used, device)
+                    if args.evaluator == 'gcn':
+                        nc_acc, nc_model = evaluate_nc_gpu(modified_adj, feat_used, labels_used, idx_train_used, idx_val_used, idx_test_used, device)
+                    elif args.evaluator == 'gat':
+                        nc_acc, nc_model = evaluate_nc_gat_gpu(modified_adj, feat_used, labels_used, idx_train_used, idx_val_used, idx_test_used, device)
+                    elif args.evaluator == 'appnp':
+                        nc_acc, nc_model = evaluate_nc_appnp_gpu(modified_adj, feat_used, labels_used, idx_train_used, idx_val_used, idx_test_used, device)
                     attack_time = None
                     saved_metrics = loaded.get('metrics', {}) or {}
                     # merge metrics with newly computed NC if needed
@@ -880,7 +1110,12 @@ def run_exploration():
                     attack_time = time.time() - t0
 
                     # Evaluate on modified graph and obtain trained model for stratified analysis
-                    nc_acc, nc_model = evaluate_nc_gpu(modified_adj, feat_tensor, labels, idx_train, idx_val, idx_test, device)
+                    if args.evaluator == 'gcn':
+                        nc_acc, nc_model = evaluate_nc_gpu(modified_adj, feat_tensor, labels, idx_train, idx_val, idx_test, device)
+                    elif args.evaluator == 'gat':
+                        nc_acc, nc_model = evaluate_nc_gat_gpu(modified_adj, feat_tensor, labels, idx_train, idx_val, idx_test, device)
+                    elif args.evaluator == 'appnp':
+                        nc_acc, nc_model = evaluate_nc_appnp_gpu(modified_adj, feat_tensor, labels, idx_train, idx_val, idx_test, device)
                     nc_drop = clean_nc - nc_acc
 
                     metrics = {
@@ -944,11 +1179,13 @@ def run_exploration():
                 pbar.update(1)
 
     # 保存结果为 CSV + Excel（若可用）
-    df = pd.DataFrame(all_results)
-    filename = f"eta_exploration_{args.dataset}_full_gpu.csv"
-    df.to_csv(filename, index=False)
-    print(f"\n{'='*70}")
-    print(f"Results saved to {filename}")
+        # 将本次 run 的结果加入总集合
+        all_runs_results.append(pd.DataFrame(all_results))
+        df = pd.DataFrame(all_results)
+        filename = f"eta_exploration_{args.dataset}_full_gpu_seed_{cur_seed}.csv"
+        df.to_csv(filename, index=False)
+        print(f"\n{'='*70}")
+        print(f"Results saved to {filename}")
 
     xlsx_name = f"eta_exploration_{args.dataset}_full_gpu.xlsx"
     try:
@@ -959,41 +1196,59 @@ def run_exploration():
     except Exception as e:
         print(f"Failed to write Excel file: {e}")
 
-    print(f"{'='*70}")
+        print(f"{'='*70}")
 
-    print("\nGenerating plots...")
-    plot_results(df, args.dataset, strategy_list, eta_list, ptb_rate_list)
+        print("\nGenerating plots...")
+        plot_results(df, args.dataset, strategy_list, eta_list, ptb_rate_list)
 
-    # Deep analysis plots for paper
-    try:
-        plot_deep_analysis_results(df, args.dataset)
-    except Exception as e:
-        print(f"Error generating deep analysis plots: {e}")
+        # Deep analysis plots for paper
+        try:
+            plot_deep_analysis_results(df, args.dataset)
+        except Exception as e:
+            print(f"Error generating deep analysis plots: {e}")
 
-    print("\n=== Summary by Strategy ===")
-    for strategy in strategy_list:
-        subset = df[df['strategy'] == strategy]
-        if len(subset) > 0:
-            print(f"\n{strategy.upper()}:")
-            print(subset[['eta', 'nc', 'nc_drop', 'edge_change', 'denoising_factor']].to_string(index=False))
+        print("\n=== Summary by Strategy (seed run) ===")
+        for strategy in strategy_list:
+            subset = df[df['strategy'] == strategy]
+            if len(subset) > 0:
+                print(f"\n{strategy.upper()}:")
+                print(subset[['eta', 'nc', 'nc_drop', 'edge_change', 'denoising_factor']].to_string(index=False))
 
-    print("\n=== Strategy Comparison (Best Performance) ===")
-    print(f"{'Strategy':<12} {'Best Eta':<10} {'NC Drop':<12}")
-    print("-" * 40)
-    for strategy in strategy_list:
-        subset = df[df['strategy'] == strategy]
-        if len(subset) > 0:
-            best_row = subset.loc[subset['nc_drop'].idxmax()]
-            print(f"{strategy:<12} {best_row['eta']:<10.0f} {best_row['nc_drop']:<12.4f}")
+        print("\n=== Strategy Comparison (Best Performance, seed run) ===")
+        print(f"{'Strategy':<12} {'Best Eta':<10} {'NC Drop':<12}")
+        print("-" * 40)
+        for strategy in strategy_list:
+            subset = df[df['strategy'] == strategy]
+            if len(subset) > 0:
+                best_row = subset.loc[subset['nc_drop'].idxmax()]
+                print(f"{strategy:<12} {best_row['eta']:<10.0f} {best_row['nc_drop']:<12.4f}")
 
-    print("\n=== Eta Impact Analysis ===")
-    for eta in eta_list:
-        subset = df[df['eta'] == eta]
-        if len(subset) > 0:
-            avg_nc_drop = subset['nc_drop'].mean()
-            print(f"Eta={eta:3d}: Avg NC Drop={avg_nc_drop:+.4f}")
+        print("\n=== Eta Impact Analysis (seed run) ===")
+        for eta in eta_list:
+            subset = df[df['eta'] == eta]
+            if len(subset) > 0:
+                avg_nc_drop = subset['nc_drop'].mean()
+                print(f"Eta={eta:3d}: Avg NC Drop={avg_nc_drop:+.4f}")
 
-    pbar.close()
+        pbar.close()
+
+    # 如果 repeat>1，聚合平均
+    if args.repeat > 1:
+        df_all = pd.concat(all_runs_results, ignore_index=True)
+        group_cols = ['ptb_rate','strategy','eta']
+        mean_df = df_all.groupby(group_cols, as_index=False).agg({
+            'nc':'mean',
+            'nc_drop':'mean',
+            'edge_change':'mean',
+            'baseline_hetero':'mean',
+            'deleted_hetero':'mean',
+            'denoising_factor':'mean',
+            'acc_top':'mean',
+            'acc_bot':'mean'
+        })
+        avg_name = f"eta_exploration_{args.dataset}_full_gpu_avg_{args.repeat}runs.csv"
+        mean_df.to_csv(avg_name, index=False)
+        print(f"\nAveraged results over {args.repeat} runs saved to {avg_name}")
 
 if __name__ == '__main__':
     run_exploration()
