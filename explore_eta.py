@@ -55,6 +55,7 @@ class WeightedMettackGPU(nn.Module):
         返回 weight_matrix: FloatTensor (N,N)
         """
         N = adj_tensor.shape[0]
+        #总节点数
         # degrees
         degrees = adj_tensor.sum(dim=1)  # (N,)
         if eta == 0:
@@ -734,8 +735,13 @@ def run_exploration():
     parser.add_argument('--device', type=str, default='cuda')
     parser.add_argument('--sample', action='store_true', help='Use probability sampling in WeightedMettackGPU')
     parser.add_argument('--attack_force', action='store_true', help='Force re-generation even if cached graph exists')
-    # NOTE: action='store_true' typically defaults to False; to honor request default True, set default=True
-    parser.add_argument('--save_graphs', action='store_true', default=True, help='Enable saving generated graphs (default: True)')
+    # # NOTE: action='store_true' typically defaults to False; to honor request default True, set default=True
+    # parser.add_argument('--save_graphs', action='store_true', default=True, help='Enable saving generated graphs (default: True)')
+       # NOTE: action='store_true' typically defaults to False; keep default True but allow disabling via --no_save_graphs
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--save_graphs', dest='save_graphs', action='store_true', help='Enable saving generated graphs')
+    group.add_argument('--no_save_graphs', dest='save_graphs', action='store_false', help='Disable saving generated graphs')
+    parser.set_defaults(save_graphs=True)
     args = parser.parse_args()
 
     np.random.seed(args.seed)
